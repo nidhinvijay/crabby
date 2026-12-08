@@ -6,13 +6,17 @@
 # - Drag it with the mouse. Let go near the left or right edge and it sticks there; near the
 #   top it hangs for a moment, then drops; anywhere else it falls to the bottom.
 # - Double-click it to change its outfit. It also changes outfit by itself every few minutes.
-# - Right-click it for a menu: outfit, size, sleep, quit.
+# - Right-click it for a menu: outfit, size, classic look, sleep, quit.
+# - Its eyes follow the mouse while it rests. Carry it too long, shake it, click it again and again or throw it
+#   hard and it gets grumpy for a moment. (The drawing is in crab_art.py; "Classic look" uses sprites.json.)
 # - It gets tired when your plan usage is high,
 #   shakes when a turn fails, holds a prop for the tool Claude uses, and jumps when Claude needs you.
 # - Remembers outfit, size and resting spot in settings.json (this folder).
-# - Stop it: run /pet again in Claude, or create a file named "quit" here.
+# - Throw it and it bounces; a hard throw leaves it dizzy. Left idle for a while it looks sad.
+# - Stop it: run /pet again in Claude, use Quit in the menu (both keep it off until /pet), or create a file named "quit" here.
 import ctypes
 import datetime
+import functools
 import glob
 import json
 import math
@@ -24,9 +28,12 @@ import traceback
 import zlib
 import tkinter as tk
 
+import crab_art as art
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 ALIVE = os.path.join(BASE, 'alive')
 QUIT = os.path.join(BASE, 'quit')
+OFF = os.path.join(BASE, 'off')    # the user turned the pet off: the mod must not start it by itself
 LOG = os.path.join(BASE, 'pet.log')
 DEBUG = bool(os.environ.get('CRAB_DEBUG'))
 SETTINGS = os.path.join(BASE, 'settings.json')
@@ -35,21 +42,35 @@ BUSY_STALE_S = 20 * 60     # ignore "busy" from a session that went quiet this l
 BOTTOM_MARGIN = 0          # gap between the crab's feet and the bottom edge (0 = standing right on it; was 14)
 STICK_PX = 70              # let go this close to an edge and it sticks
 GRAVITY = 2200.0
-OUTFITS = ['other', 'chef', 'pirate', 'dev', 'student', 'manager', 'teacher', 'wizard', 'scientist', 'ninja', 'musician', 'gardener', 'viking', 'santa']
+OUTFITS = ['other', 'chef', 'pirate', 'dev', 'student', 'manager', 'wizard', 'ninja', 'viking', 'santa']
 OUTFIT_EVERY = (150, 420)  # seconds, random between these
 
 PET_HOLD_S = 0.45          # press and hold this long without moving = petting
 BREAK_AFTER_S = 3600       # after this long of non-stop work the crab stretches and yawns ("take a break")
 BREAK_EVERY_S = 1800       # ...and again every this long while the work goes on
-DEEP_AFTER = int(os.environ.get('CRAB_DEEP', 600))  # seconds idle before it stops redrawing completely
+DEEP_AFTER = int(os.environ.get('CRAB_DEEP', 1800))  # seconds idle before it stops redrawing completely
 MIGRATE_AFTER = (300, 300)  # seconds on a secondary screen before the crab walks over to the main screen
 WANDER_IDLE_S = 60         # after Claude goes quiet the crab wanders this long, then walks to its bed in the bottom-right corner
-AWAKE_FOR = 90           # seconds it stays awake (tricks) after it gets home, then it dozes
+AWAKE_FOR = 1800         # seconds it stays awake (30 min) after it gets home, then it dozes
+SAD_AFTER_S = 300        # awake and left alone this long: it looks sad
+PROP_HOLD_MS = 5000      # most tools finish in a blink: keep holding that tool's item this long
 TRICK_DUR = {'blink': 0.25, 'wave': 1.6, 'hop': 0.6, 'yawn': 1.3}
+ART_FRAME = art.FRAME_MS / 1000.0
+NEW_TRICK_DUR = dict(TRICK_DUR, yawn=art.FRAMES * ART_FRAME, look=art.FRAMES * ART_FRAME)  # the new look also glances left and right
+# when it gets grumpy (never because of a tool error)
+ANGRY_S = 3.5              # how long it stays grumpy
+ANGRY_AFTER_DIZZY_S = 2.5  # ...and how long after a hard throw, once the dizziness is over
+CARRY_ANGRY_S = 6.0        # carried around this long without being put down (holding it still is petting, not carrying)
+SHAKE_LEG_PX = 40          # shaking: a swing at least this long...
+SHAKE_TURNS = 4            # ...that turns back this many times...
+SHAKE_WINDOW_S = 1.5       # ...within this long
+CLICKS_ANGRY = 5           # this many clicks...
+CLICK_WINDOW_S = 3.0       # ...within this long
+HARD_THROW = 1500.0        # px/s at let-go: a hard throw (if it also ends up dizzy)
 TOOL_PROP = {'Read': 'lens', 'Grep': 'lens', 'Glob': 'lens', 'WebSearch': 'lens', 'WebFetch': 'lens', 'ToolSearch': 'lens',
              'Edit': 'hammer', 'Write': 'hammer', 'NotebookEdit': 'hammer', 'MultiEdit': 'hammer',
              'Bash': 'term', 'PowerShell': 'term'}
-NAMES = {'other': 'Plain', 'chef': 'Chef', 'pirate': 'Pirate', 'dev': 'Dev', 'student': 'Student', 'manager': 'Manager', 'teacher': 'Teacher', 'wizard': 'Wizard', 'scientist': 'Scientist', 'ninja': 'Ninja', 'musician': 'Musician', 'gardener': 'Gardener', 'viking': 'Viking', 'santa': 'Santa hat'}
+NAMES = {'other': 'Plain', 'chef': 'Chef', 'pirate': 'Pirate', 'dev': 'Dev', 'student': 'Student', 'manager': 'Manager', 'wizard': 'Wizard', 'ninja': 'Ninja', 'viking': 'Viking', 'santa': 'Santa hat'}
 if time.localtime().tm_mon != 12 and 'santa' in OUTFITS:
     OUTFITS.remove('santa')  # the Santa hat is for December only
 CLAY = '#d97757'
@@ -302,6 +323,13 @@ for name, rects in SPR.items():
         if col is not None:
             out.append((x, y, w, h, col, cls))
     SPRITES[name] = out
+if isinstance(PREFS.get('outfit'), str) and PREFS['outfit'] not in SPRITES:
+    PREFS['outfit'] = 'other'  # a saved outfit that no longer exists: plain
+
+
+def classic():
+    """True when the user chose the old drawing in the menu."""
+    return bool(PREFS.get('classic'))
 
 
 def place(surf, x, y, w, h, dirn, S=None):
@@ -319,6 +347,155 @@ def place(surf, x, y, w, h, dirn, S=None):
         return sx, PAD + x * S, sx + h * S, PAD + (x + w) * S
     sx = TOP_PAD + y * S  # right wall
     return sx, PAD + x * S, sx + h * S, PAD + (x + w) * S
+
+
+MAX_THROW = 2600.0         # px/s: the fastest a flick can send it
+FAST_THROW = 700.0         # px/s: faster than this and it bounces off an edge instead of sticking to it
+BOUNCE, WALL_BOUNCE = 0.42, 0.5
+SETTLE_VY, SETTLE_VX = 300.0, 60.0
+SQUASH_S = 0.28            # how long one squash-and-spring lasts
+
+
+def throw_velocity(samples, now):
+    """Mouse speed over the last tenth of a second of a drag; samples are (time, x, y)."""
+    pts = [p for p in samples if now - p[0] <= 0.1]
+    if len(pts) < 2:
+        return 0.0, 0.0
+    span = max(now - pts[0][0], 0.016)
+    clamp = lambda v: max(-MAX_THROW, min(MAX_THROW, v))
+    return clamp((pts[-1][1] - pts[0][1]) / span), clamp((pts[-1][2] - pts[0][2]) / span)
+
+
+def bounce_step(x, y, vx, vy, dt, w, h, floor, mons, gap=TOP_PAD):
+    """One step of a thrown crab: returns x, y, vx, vy, what it hit, how hard, and whether it came to rest."""
+    dt = min(dt, 0.05)
+    vy += GRAVITY * dt
+    nx, ny = x + vx * dt, y + vy * dt
+    m = pick_mon(mons, x + w / 2, y + h / 2)
+    left, top, right = m.work[0], m.work[1], m.work[2]
+    hit, speed, done = None, 0.0, False
+    # a side stops it when it is the end of the desktop, or when no screen continues past it at this height
+    if nx < left and (m.outer[0] or not in_any(mons, nx + w / 2, y + h / 2)):
+        nx, hit, speed, vx = float(left), 'left', abs(vx), abs(vx) * WALL_BOUNCE
+    elif nx > right - w and (m.outer[2] or not in_any(mons, nx + w / 2, y + h / 2)):
+        nx, hit, speed, vx = float(right - w), 'right', abs(vx), -abs(vx) * WALL_BOUNCE
+    if ny < top - gap and m.outer[1]:  # gap is the empty space above the crab
+        ny, hit, speed, vy = float(top - gap), 'top', abs(vy), abs(vy) * WALL_BOUNCE
+    if ny >= floor:
+        impact, ny = vy, float(floor)
+        if impact * BOUNCE >= SETTLE_VY:
+            hit, speed, vy, vx = 'floor', impact, -impact * BOUNCE, vx * 0.75
+        else:  # too slow to leave the ground: slide to a stop
+            if impact >= SETTLE_VY:
+                hit, speed = 'floor', impact
+            vy, vx = 0.0, vx * math.exp(-6 * dt)
+            if abs(vx) < SETTLE_VX:
+                vx, done = 0.0, True
+    return nx, ny, vx, vy, hit, speed, done
+
+
+def squash_amount(amp, t):
+    """How flat the crab is t seconds after a hit: starts at amp, springs the other way, ends at 0."""
+    if t >= SQUASH_S:
+        return 0.0
+    return amp * math.cos(2 * math.pi * t / SQUASH_S) * (1 - t / SQUASH_S)
+
+
+ORIGIN = {'floor': (PAD, TOP_PAD), 'ceil': (PAD, PAD), 'left': (PAD, PAD), 'right': (TOP_PAD, PAD)}  # where art unit (0, 0) is
+LOOPING = ('idle', 'walk', 'work', 'sleep', 'sad', 'picked', 'collapsed')  # run on the shared clock; the others start at frame 0
+PLAY_ONCE = ('yawn', 'look', 'stretch')
+
+
+@functools.lru_cache(maxsize=192)
+def picture(scale, surf, dirn, outfit, state, frame, item, gaze, dots, tired, hearts, puff_t, hidden):
+    """One frame of the new look in canvas pixels: (body, symbols), each a tuple of (x0, y0, x1, y1, colour)."""
+    ox, oy = ORIGIN[surf]
+
+    def pixels(rs):
+        out = []
+        for x, y, w, h, col in rs:
+            a, b = ox + math.floor(x * scale + .5), oy + math.floor(y * scale + .5)
+            c, d = ox + math.floor((x + w) * scale + .5), oy + math.floor((y + h) * scale + .5)
+            if c > a and d > b:
+                out.append((a, b, c, d, col))
+        return tuple(out)
+
+    body, upright = art.parts(outfit, state, frame, item, gaze, surf, dirn, dots=dots, tired=tired, hearts=hearts, puff_t=puff_t, hidden=hidden)
+    return pixels(body), pixels(upright)
+
+
+def art_state(mode, mood, petting, grumpy, face, calling, shaking, pose, hearts, walking, working, trick, asleep):
+    """Which drawing fits what the crab is doing. working is only ever True for a main crab."""
+    if mood == 'dead':
+        return 'collapsed'
+    if mode in ('drag', 'fall'):
+        return 'petted' if petting else 'angry' if grumpy else 'picked'
+    if face == 'dizzy':
+        return 'dizzy'
+    if calling:
+        return 'wave'
+    if shaking:
+        return 'oops'
+    if grumpy:
+        return 'angry'
+    if pose:
+        return {'greet': 'greet', 'break': 'stretch', 'joy': 'joy'}[pose]
+    if petting:
+        return 'petted'
+    if walking:
+        return 'walk'
+    if hearts:
+        return 'happy'
+    if asleep:
+        return 'sleep'
+    if trick:
+        return {'wave': 'hello', 'yawn': 'yawn', 'look': 'look'}.get(trick, 'idle')
+    if face == 'sad':
+        return 'sad'
+    return 'work' if working else 'idle'
+
+
+def art_frame(state, now, since, still, trick):
+    """The frame to draw. Coarse steps where little moves, so the canvas is redrawn less often."""
+    if state == 'collapsed':
+        return 0
+    if still:
+        return 14 if state == 'sleep' else 0
+    if state == 'idle' and trick == 'blink':
+        return 20
+    n = int((now if state in LOOPING else now - since) / ART_FRAME)
+    n = min(n, art.FRAMES - 1) if state in PLAY_ONCE else n % art.FRAMES
+    if state == 'sleep':
+        return n - n % 3
+    if state == 'idle':
+        return n - n % 2  # breathing and blinking change on even frames
+    return n
+
+
+def gaze_toward(pointer, centre, dead):
+    """-1, 0 or 1: which way the eyes turn to look at the mouse."""
+    d = pointer - centre
+    return 0 if abs(d) <= dead else (1 if d > 0 else -1)
+
+
+class ShakeDetector:
+    """Fed the mouse while it carries a crab: True once it has been swung back and forth quickly."""
+
+    def __init__(self, x, y):
+        self.axes = [[x, 0], [y, 0]]  # per axis: the furthest point of this swing, and its direction
+        self.turns = []
+
+    def feed(self, now, x, y):
+        for axis, v in zip(self.axes, (x, y)):
+            end, way = axis
+            if way and (v - end) * way > 0:
+                axis[0] = v
+            elif abs(v - end) >= SHAKE_LEG_PX:
+                axis[0], axis[1] = v, 1 if v > end else -1
+                if way:
+                    self.turns.append(now)
+        self.turns = [t for t in self.turns if now - t <= SHAKE_WINDOW_S]
+        return len(self.turns) >= SHAKE_TURNS
 
 
 class Crab:
@@ -356,6 +533,14 @@ class Crab:
         self.mode, self.pause_until = 'pause', 0.0
         self.tx, self.ty = self.x, self.y
         self.vy = 0.0
+        self.sq_t0, self.sq_amp, self.sq_side = 0.0, 0.0, 'floor'
+        self.drag_samples = []
+        self.dizzy_until = 0.0
+        self.angry_from, self.angry_until = 0.0, 0.0
+        self.click_times, self.shaker = [], None
+        self.carry_t0, self.carry_done = 0.0, False
+        self.hard_throw, self.got_dizzy = False, False
+        self.anim, self.anim_t0 = '', 0.0
         self.ceil_until = 0.0
         self.speed = (70.0 if main else random.uniform(55.0, 95.0)) * self.scale / 2
         self.resting = False
@@ -529,14 +714,34 @@ class Crab:
         except Exception:
             pass
 
+    # ---- grumpiness ----
+    def get_angry(self, now, delay=0.0, dur=ANGRY_S):
+        if self.mood == 'dead' or classic():
+            return
+        if self.fx_t0 is not None:  # let the outfit change finish first
+            delay = max(delay, self.fx_t0 + 1.1 - now)
+        self.angry_from, self.angry_until = now + delay, now + delay + dur
+
+    def grumpy(self, now):
+        return self.angry_from <= now < self.angry_until and self.mood != 'dead' and not classic()
+
+    def note_click(self, now):
+        self.click_times = [t for t in self.click_times if now - t < CLICK_WINDOW_S] + [now]
+        if len(self.click_times) >= CLICKS_ANGRY:
+            self.click_times = []
+            self.get_angry(now)
+
     # ---- mouse: drag, drop, stick ----
     def on_press(self, ev):
         self.hide_tip()
         self.idle_since = time.time()
         self.press_t, self.press_xy, self.moved, self.petting = time.time(), (ev.x_root, ev.y_root), False, False
+        self.note_click(self.press_t)
+        self.shaker, self.carry_done = ShakeDetector(ev.x_root, ev.y_root), False
         self.wall_until, self.climb = None, None
         self.mode = 'drag'
-        self.vy = 0.0
+        self.vy, self.vx = 0.0, 0.0
+        self.drag_samples = [(time.perf_counter(), ev.x_root, ev.y_root)]
         if self.surf != 'floor':
             self.set_surface('floor')
             self.x, self.y = ev.x_root - self.w / 2, ev.y_root - self.h / 2
@@ -548,8 +753,14 @@ class Crab:
     def on_motion(self, ev):
         if self.mode != 'drag':
             return
+        now = time.time()
         if not self.moved and abs(ev.x_root - self.press_xy[0]) + abs(ev.y_root - self.press_xy[1]) > 5:
             self.moved, self.petting = True, False
+            self.carry_t0, self.click_times = now, []  # carried, so not a click
+        if self.moved and self.shaker is not None and self.shaker.feed(now, ev.x_root, ev.y_root):
+            self.shaker = None  # once per pick-up
+            self.get_angry(now)
+        self.drag_samples = self.drag_samples[-20:] + [(time.perf_counter(), ev.x_root, ev.y_root)]
         self.x, self.y = ev.x_root - self.drag_off[0], ev.y_root - self.drag_off[1]
         self.pos_shown = (int(self.x), int(self.y))
         self.win.geometry('+%d+%d' % (int(self.x), int(self.y)))
@@ -568,7 +779,11 @@ class Crab:
         mon = pick_mon(self.mons, cx, cy)  # the screen it was dropped on
         self.set_mon(mon)
         left, top, right, bottom = mon.work
-        if self.main:  # only the outer edges of the whole desktop stick; inner edges are for walking across
+        t = time.perf_counter()
+        vx, vy = throw_velocity(self.drag_samples + [(t, ev.x_root, ev.y_root)], t)
+        thrown = math.hypot(vx, vy) > FAST_THROW
+        self.hard_throw, self.got_dizzy = math.hypot(vx, vy) > HARD_THROW, False
+        if self.main and not thrown:  # only the outer edges of the whole desktop stick; inner edges are for walking across
             if cx - left < STICK_PX and mon.outer[0]:
                 return self.attach('left')
             if right - cx < STICK_PX and mon.outer[2]:
@@ -576,14 +791,16 @@ class Crab:
             if cy - top < STICK_PX and mon.outer[1]:
                 return self.attach('ceil')
         self.x = min(max(self.x, left), right - self.w)
-        self.mode, self.vy = 'fall', 0.0
+        self.mode, self.vx, self.vy, self.roam_fall = 'fall', vx, vy, False
 
     def on_double(self, ev):
+        now = time.time()
+        self.note_click(now)  # tk sends the second click of a pair here instead of to on_press
         if self.main and self.sleeping:
             self.sleeping = False
-            self.idle_since = time.time()
-        elif self.main and self.fx_t0 is None:
-            self.start_fx(time.time())
+            self.idle_since = now
+        elif self.main and self.fx_t0 is None and now >= self.angry_until:
+            self.start_fx(now)
 
     def on_menu(self, ev):
         if not self.main:
@@ -599,6 +816,8 @@ class Crab:
         for n, label in ((2, 'Small'), (3, 'Medium'), (4, 'Large'), (5, 'Extra large')):
             sm.add_command(label=label + (' (now)' if n == SCALE else ''), command=lambda n=n: APP['size'](n))
         m.add_cascade(label='Change size', menu=sm)
+        self.classic_var = tk.BooleanVar(master=self.win, value=classic())
+        m.add_checkbutton(label='Classic look', variable=self.classic_var, command=APP['classic'])
         m.add_command(label='Wake up' if self.sleeping else 'Put to sleep', command=lambda: APP['sleep'](self))
         m.add_command(label='Hide for 1 hour', command=APP['hide'])
         m.add_separator()
@@ -612,7 +831,7 @@ class Crab:
         self.shake_until = now + 1.3
 
     def start_pose(self, name, now, dur):
-        if self.pose is None and self.surf == 'floor' and self.mode in ('walk', 'pause', 'rest') and self.fx_t0 is None:
+        if self.pose is None and self.surf == 'floor' and self.mode in ('walk', 'pause', 'rest') and self.fx_t0 is None and not self.grumpy(now):
             self.pose, self.pose_until = name, now + dur
             return True
         return False
@@ -754,21 +973,43 @@ class Crab:
             active, walking = True, True  # legs dangle and kick
             if main and not self.moved and now - self.press_t > PET_HOLD_S:
                 self.petting = True  # held still: it is being petted
+                self.click_times, self.angry_until = [], 0.0  # petting calms it down
+            if self.moved and not self.carry_done and now - self.carry_t0 >= CARRY_ANGRY_S:
+                self.carry_done = True  # carried about for too long
+                self.get_angry(now)
             if self.petting:
                 walking = False
         elif self.mode == 'fall':
             active, walking = True, True
-            self.vy += GRAVITY * dt
-            self.y += self.vy * dt
+            if self.roam_fall:  # it climbed down or the floor moved by itself: a plain drop
+                self.vy += GRAVITY * dt
+                self.y += self.vy * dt
+                landed = self.y >= self.floor_y()
+            else:  # dropped or thrown by hand: fly and bounce
+                self.x, self.y, self.vx, self.vy, hit, speed, landed = bounce_step(
+                    self.x, self.y, self.vx, self.vy, dt, self.w, self.h, self.floor_y(), self.mons)
+                self.set_mon(pick_mon(self.mons, self.x + self.w / 2, self.y + self.h / 2))
+                if abs(self.vx) > SETTLE_VX:
+                    self.dir = 1 if self.vx > 0 else -1
+                if hit:
+                    self.sq_t0, self.sq_side = now, hit
+                    self.sq_amp = min(0.24, speed / 4500)
+                    if speed > 900:
+                        self.dizzy_until = now + 1.2
+                        self.got_dizzy = True
             fy = self.floor_y()
-            if self.y >= fy:
-                self.y, self.vy = float(fy), 0.0
+            if landed:
+                self.y, self.vy, self.vx = float(fy), 0.0, 0.0
                 self.home = (self.x, float(fy))  # rest where it landed
                 if main and self.slot == 0 and not self.roam_fall and self.mon is self.mons[0]:  # only a drop on the main screen is remembered
                     PREFS['home_x'] = int(self.x)
                     save_prefs()
                 self.roam_fall = False
                 self.mode, self.pause_until = 'pause', now + 0.5
+                if self.hard_throw and self.got_dizzy and not classic():  # dizzy first, then grumpy for a moment
+                    self.dizzy_until = max(self.dizzy_until, now + 1.2)
+                    self.get_angry(now, self.dizzy_until - now, ANGRY_AFTER_DIZZY_S)
+                self.hard_throw = False
         elif self.mode == 'jump':
             active, walking = True, True
             self.vy += GRAVITY * dt
@@ -790,8 +1031,8 @@ class Crab:
             if now >= self.ceil_until:
                 self.set_surface('floor')
                 self.mode, self.vy = 'fall', 0.0
-        elif self.pose is not None and self.mode in ('walk', 'pause', 'rest'):
-            pass  # greeting a friend, stretching or hopping for joy: stand still for a moment
+        elif (self.pose is not None or self.grumpy(now)) and self.mode in ('walk', 'pause', 'rest'):
+            pass  # greeting a friend, stretching, hopping for joy or stomping: stand still for a moment
         else:
             idle_main = main and not working and not still and not calling
             if still or calling:
@@ -818,6 +1059,8 @@ class Crab:
                 if self.mode == 'pause' and now >= self.pause_until:
                     self.pick_target()
             if self.mode == 'walk':
+                if self.surf == 'floor':
+                    self.ty = float(self.floor_y())  # the taskbar may have moved since this walk began: aim at today's floor
                 dx, dy = self.tx - self.x, self.ty - self.y
                 dist = (dx * dx + dy * dy) ** 0.5
                 step = self.speed * dt * (0.55 if mood == 'tired' else 1.0)
@@ -859,10 +1102,11 @@ class Crab:
         at_rest = main and self.resting and not calling and mood != 'dead' and self.fx_t0 is None
         self.asleep = at_rest and (self.sleeping or now - self.rest_since > AWAKE_FOR)
         self.deep = main and self.resting and now - self.idle_since > DEEP_AFTER and not calling
-        if at_rest and not self.asleep and not self.deep:  # idle tricks: blink, wave, hop, yawn
+        if at_rest and not self.asleep and not self.deep and not self.grumpy(now):  # idle tricks: blink, wave, hop, yawn, look
+            tricks = TRICK_DUR if classic() else NEW_TRICK_DUR
             if self.trick is None and now >= self.next_trick:
-                self.trick, self.trick_t0 = random.choice(('blink', 'wave', 'hop', 'yawn')), now
-            if self.trick is not None and now - self.trick_t0 > TRICK_DUR[self.trick]:
+                self.trick, self.trick_t0 = random.choice(tuple(tricks)), now
+            if self.trick is not None and now - self.trick_t0 > tricks.get(self.trick, 0):
                 self.trick, self.next_trick = None, now + random.uniform(5, 13)
         else:
             self.trick = None
@@ -880,10 +1124,10 @@ class Crab:
                 oy = -int(abs(math.sin(now * math.pi / 0.3)) * 1.5 * self.scale)
             elif self.trick == 'hop':
                 oy = -int(abs(math.sin(math.pi * (now - self.trick_t0) / 0.3)) * 4 * self.scale)
-        if shaking:
+        if shaking and classic():  # the new drawing shakes by itself
             ox = int(math.sin(now * 45) * 6 * max(0.2, (self.shake_until - now) / 1.3))
         self.ox, self.oy = ox, oy
-        if self.trick or calling or shaking or self.pose or self.petting:
+        if self.trick or calling or shaking or self.pose or self.petting or now < self.dizzy_until or now - self.sq_t0 < SQUASH_S or now < self.angry_until:
             active = True
 
         if walking:
@@ -894,6 +1138,17 @@ class Crab:
         return active
 
     # ---- drawing ----
+    def face(self, now, hearts, mood, calling):
+        """'dizzy' after a hard throw, 'sad' when awake but left alone for long, otherwise None."""
+        if mood == 'dead' or self.mode == 'fall' or (self.mode == 'drag' and not self.petting):
+            return None
+        if now < self.dizzy_until:
+            return 'dizzy'
+        if (self.resting and now - self.idle_since > SAD_AFTER_S and mood == 'ok' and not (self.asleep or self.deep)
+                and not (hearts or calling or self.petting or self.pose) and self.trick not in ('wave', 'blink', 'yawn')):
+            return 'sad'
+        return None
+
     def anchor(self):
         """Where the bubble, hearts and z's start, and which way is 'up' away from the crab."""
         S = self.scale
@@ -910,13 +1165,80 @@ class Crab:
         if (ix, iy) != self.pos_shown:  # moving the window is cheap; redrawing the crab only when its pose changes
             self.pos_shown = (ix, iy)
             self.win.geometry('+%d+%d' % (ix, iy))
+        paint = self.draw_classic if classic() else self.draw_art
+        paint(now, walking, working, hearts, mood, calling, shaking)
+
+    def squash_canvas(self, k, body=None):
+        """Flatten what is on the canvas against whatever it just hit. body keeps a wide drawing inside the window."""
+        S, side = self.scale, self.sq_side
+        along = side in ('left', 'right')
+        sx0 = PAD if side == 'left' else PAD + SPR_W * S if side == 'right' else self.w / 2
+        sy0 = TOP_PAD if side == 'top' else TOP_PAD + SPR_H * S  # otherwise the feet stay put
+        fx, fy = (1 - k, 1 + k * 0.7) if along else (1 + k * 0.7, 1 - k)
+        if body:
+            lo, hi = min(r[0] for r in body), max(r[2] for r in body)
+            if lo < sx0:
+                fx = min(fx, sx0 / (sx0 - lo))
+            if hi > sx0:
+                fx = min(fx, (self.w - sx0) / (hi - sx0))
+        self.cv.scale('all', sx0, sy0, fx, fy)
+
+    def draw_art(self, now, walking, working, hearts, mood, calling, shaking):
+        """The new look (crab_art.py). The canvas is only redrawn when the picture itself changes."""
+        main = self.main
+        fx_t = None if self.fx_t0 is None else now - self.fx_t0
+        trick = self.trick if main else None
+        petting = main and self.petting
+        busy = main and working and not calling
+        item = TOOL_PROP.get(self.tool) if busy else None
+        if item is None and self.cup:
+            item = 'cup'
+        face = self.face(now, hearts, mood, calling)
+        happy = main and hearts
+        state = art_state(self.mode, mood, petting, self.grumpy(now), face, calling, shaking, self.pose, happy, walking,
+                          main and working and self.mode != 'drag', trick, main and self.asleep)
+        if state != self.anim:
+            self.anim, self.anim_t0 = state, now
+        frame = art_frame(state, now, self.anim_t0, self.deep, trick)
+        gaze = 0
+        if main and state == 'idle' and self.resting and not (self.deep or trick):
+            along_y = self.surf in ('left', 'right')
+            pointer = self.win.winfo_pointery() if along_y else self.win.winfo_pointerx()
+            gaze = gaze_toward(pointer, self.y + self.h / 2 if along_y else self.x + self.w / 2, SPR_W * self.scale / 2)
+        puff_t, hidden = None, False
+        if fx_t is not None:
+            puff_t, hidden = min(1.1, int(fx_t * 15) / 15.0), 0.2 <= fx_t <= 0.5
+        body, upright = picture(self.scale, self.surf, self.dir, self.tier, state, frame, item, gaze,
+                                bool(busy and not hearts and self.mode != 'drag'), mood == 'tired',
+                                bool((petting and mood == 'dead') or (happy and state == 'walk')), puff_t, hidden)
+        t_hit = now - self.sq_t0
+        k = squash_amount(self.sq_amp, t_hit) if self.surf == 'floor' and 0 <= t_hit < SQUASH_S else 0.0
+        key = (body, upright, round(k, 3))
+        if key == self.shown:
+            return
+        self.shown = key
+        cv = self.cv
+        cv.delete('all')
+        for a, b, c, d, col in body:
+            cv.create_rectangle(a, b, c, d, fill=col, outline='')
+        if k:
+            self.squash_canvas(k, body)
+        for a, b, c, d, col in upright:
+            cv.create_rectangle(a, b, c, d, fill=col, outline='')
+
+    def draw_classic(self, now, walking, working, hearts, mood, calling, shaking):
+        """The old look (sprites.json), chosen with "Classic look" in the menu."""
         main = self.main
         fx_t = None if self.fx_t0 is None else now - self.fx_t0
         trick = self.trick if main else None
         prop = TOOL_PROP.get(self.tool) if (main and working and not calling) else None
         pose = self.pose
         petting = main and self.petting
-        smooth = fx_t is not None or pose is not None or petting or (main and ((hearts and self.surf == 'floor') or trick or calling or shaking))
+        face = self.face(now, hearts, mood, calling)
+        t_hit = now - self.sq_t0
+        squash = self.surf == 'floor' and 0 <= t_hit < SQUASH_S
+        k = squash_amount(self.sq_amp, t_hit) if squash else 0.0
+        smooth = squash or face == 'dizzy' or fx_t is not None or pose is not None or petting or (main and ((hearts and self.surf == 'floor') or trick or calling or shaking))
         if smooth:
             tick = int(now * 15)
         elif self.deep:
@@ -928,7 +1250,7 @@ class Crab:
         else:
             tick = -1
         key = (self.phase if walking else -1, self.dir, walking, working, hearts, tick, self.surf, self.tier,
-               mood, prop, calling, trick, shaking, self.deep, self.asleep, pose, petting, self.cup)
+               mood, prop, calling, trick, shaking, self.deep, self.asleep, pose, petting, self.cup, face, round(k, 3))
         if key == self.shown:
             return
         self.shown = key
@@ -981,13 +1303,33 @@ class Crab:
                 R(12, 16, 1, 1, '#1f1e1d')
                 R(13, 17, 4, 1, '#1f1e1d')
                 R(17, 16, 1, 1, '#1f1e1d')
+            eyes = (9,) if self.tier == 'pirate' else (9, 19)  # the pirate's other eye is under the patch
+            if face == 'dizzy':  # spiral eyes and a wobbly mouth
+                for n, ex in enumerate(eyes):
+                    R(ex, 12, 2, 2, CLAY)
+                    a, b, c2, d = place(surf, ex, 12, 2, 2, dirn, S)
+                    mx, my, pts = (a + c2) / 2, (b + d) / 2, []
+                    for i in range(25):  # two turns, from the middle outwards
+                        ang = i * math.pi / 6 + fr * 0.7 + n * math.pi
+                        r = 1.6 * S * i / 24
+                        pts += [mx + r * math.cos(ang), my + r * math.sin(ang)]
+                    cv.create_line(*pts, fill='#1f1e1d', width=max(1, S // 2))
+                for i in range(6):
+                    R(12 + i, 17 - i % 2, 1, 1, '#1f1e1d')
+            elif face == 'sad':  # lowered eyes, a frown and a tear
+                for ex in eyes:
+                    R(ex, 12, 2, 1, CLAY)
+                R(13, 16, 4, 1, '#1f1e1d')
+                R(12, 17, 1, 1, '#1f1e1d')
+                R(17, 17, 1, 1, '#1f1e1d')
+                R(9, 15, 1, 2, '#2f8cff')
             if waving:
-                k = (fr // 3) % 2 if tick >= 0 else 0
+                up_k = (fr // 3) % 2 if tick >= 0 else 0
                 R(23, 12, 2, 3, CLAY)
-                R(23, 8 + 2 * k, 4, 4, CLAY)
+                R(23, 8 + 2 * up_k, 4, 4, CLAY)
                 if claws_up:
                     R(3, 12, 2, 3, CLAY)
-                    R(3, 8 + 2 * (1 - k), 4, 4, CLAY)
+                    R(3, 8 + 2 * (1 - up_k), 4, 4, CLAY)
             if mood == 'tired':  # big round blue sweat drops sliding down both cheeks
                 for dx0, dy0, off in ((4, 8, 0), (21, 8, 3)):
                     ty = dy0 + ((fr // 2 + off) % 6)
@@ -1024,6 +1366,9 @@ class Crab:
                 R(2, 8, 1, 1, '#cfd8e6')
                 R(3, 6, 1, 1, '#cfd8e6')
 
+        if squash:  # flatten the crab against whatever it just hit, then spring back
+            self.squash_canvas(k)
+
         ax, ay, rx, ry, px, py = self.anchor()
 
         def pt(off, up):
@@ -1052,6 +1397,11 @@ class Crab:
         elif shaking:  # a turn failed
             x0, y0 = pt(0, 10)
             cv.create_text(x0, y0, text='!', fill='#e5484d', font=('Segoe UI', 16, 'bold'))
+        elif face == 'dizzy':  # stars going round its head
+            for i in range(3):
+                ang = now * 5 + i * 2 * math.pi / 3
+                x0, y0 = pt(math.cos(ang) * 18, 9 + math.sin(ang) * 5)
+                cv.create_text(x0, y0, text='✦', fill='#ffd45e', font=('Segoe UI Symbol', 10, 'bold'))
         elif pose == 'greet':  # two crabs meet
             x0, y0 = pt(0, 10)
             cv.create_text(x0, y0, text='♥', fill='#ff6f8d', font=('Segoe UI Symbol', 12, 'bold'))
@@ -1116,12 +1466,15 @@ def read_state():
                 resets = parse_iso(j.get('resetsAt', ''))
             usage = max(usage, float(u))  # the 5-hour limit is account-wide
         sid = str(j.get('sid') or os.path.basename(f)[6:-5])
+        tool = str(j.get('tool') or '')
+        if not tool and j.get('busy') and now_ms - (j.get('toolAt') or 0) < PROP_HOLD_MS:
+            tool = str(j.get('lastTool') or '')  # it just finished: keep holding its item for a moment
         agents = {}
         for a in j.get('agents', []):
             agents[str(a.get('id'))] = a.get('tier', 'other')
         sessions.append({'sid': sid, 'project': str(j.get('project') or ''), 'busy': bool(j.get('busy')), 'agents': agents,
                          'done': j.get('doneAt', 0), 'err': j.get('errorAt', 0), 'needs': bool(j.get('needs')) and bool(j.get('busy')) and NEEDS_MIN_S * 1000 <= now_ms - (j.get('needsAt') or 0) < NEEDS_MAX_S * 1000,
-                         'tool': str(j.get('tool') or ''), 'busy_since': j.get('busySince', 0) or 0})
+                         'tool': tool, 'busy_since': j.get('busySince', 0) or 0})
     sessions.sort(key=lambda s: s['sid'])
     # chats idle for more than IDLE_GONE_S lose their crab; the most recently active one always keeps its crab
     for s in sessions:
@@ -1153,7 +1506,7 @@ def hue_pick(sid, used):
 def greet_pairs(live_list, now):
     """Two crabs walking past each other on the same floor stop and wave."""
     cand = [c for c in live_list if c.surf == 'floor' and c.mode in ('walk', 'pause') and c.pose is None
-            and now >= c.greet_cd and c.fx_t0 is None and not c.sleeping]
+            and now >= c.greet_cd and c.fx_t0 is None and not c.sleeping and not c.grumpy(now)]
     for i, a in enumerate(cand):
         for b in cand[i + 1:]:
             if a.pose is not None or b.pose is not None or a.mon is not b.mon:
@@ -1169,13 +1522,24 @@ def greet_pairs(live_list, now):
 EMPTY = {'sid': '', 'project': '', 'busy': False, 'agents': {}, 'done': 0, 'err': 0, 'needs': False, 'tool': '', 'busy_since': 0}
 
 
+def only_one():
+    """True for the first pet only. Windows grants the name atomically, even to pets started in the same instant."""
+    global _ONLY_ONE
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+    _ONLY_ONE = k32.CreateMutexW(None, False, r'Local\crab-pet-single')  # held until this process ends
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
 def main():
-    if alive_age() < 6:
+    if not only_one() or alive_age() < 6:
         return  # already running
-    try:
-        os.remove(QUIT)
-    except Exception:
-        pass
+    for f in (QUIT, OFF):  # starting it turns it on again
+        try:
+            os.remove(f)
+        except Exception:
+            pass
     root = tk.Tk()
     root.withdraw()
     crabs = {}   # ('m', sid) for a session's main crab, ('a', sid, agent) for its helpers
@@ -1212,6 +1576,15 @@ def main():
             pass
         root.destroy()
 
+    def user_quit():
+        """Quit chosen by the user: stay off until it is started again. (A "quit" file is just a stop.)"""
+        try:
+            with open(OFF, 'w') as f:
+                f.write('1')
+        except Exception:
+            log('could not write off: ' + traceback.format_exc())
+        stop()
+
     def set_outfit(c, o):
         if c.fx_t0 is None:
             c.start_fx(time.time(), o)
@@ -1221,6 +1594,12 @@ def main():
         set_scale(n)
         save_prefs()
         st['rescale'] = True
+
+    def toggle_classic():
+        PREFS['classic'] = not classic()
+        save_prefs()
+        for c in crabs.values():
+            c.shown, c.trick, c.angry_until = None, None, 0.0
 
     def toggle_sleep(c):
         c.sleeping = not c.sleeping
@@ -1248,7 +1627,7 @@ def main():
                 pass
         st['state_t'] = 0.0
 
-    APP.update({'outfit': set_outfit, 'size': set_size, 'sleep': toggle_sleep, 'quit': stop, 'used': used_by_others,
+    APP.update({'classic': toggle_classic, 'outfit': set_outfit, 'size': set_size, 'sleep': toggle_sleep, 'quit': user_quit, 'used': used_by_others,
                 'hide': hide_for_hour, 'usage': lambda: (st['s']['usage'], st['s'].get('resets', 0))})
     beat()
 
@@ -1397,6 +1776,9 @@ def main():
                 delay = 33
             elif ms and len(ms) == len(live_list) and all(c.deep for c in ms) and not any_working:
                 delay = 1000
+            elif not classic():  # wake on every second art frame
+                every = 2 * art.FRAME_MS
+                delay = every - int(time.time() * 1000) % every + 2
             elif any_working or any(c.asleep or c.mood == 'tired' for c in ms):
                 delay = 120
             else:

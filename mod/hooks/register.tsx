@@ -15,28 +15,30 @@ async function petDir($: EngineInterface): Promise<string> {
   petDirCache = `${base.split(BS).join('/')}/crabby`
   return petDirCache
 }
-// One state file per chat: the session id keeps the name stable across reloads of this mod.
+// One state file per chat. The desktop app keeps one id per chat even when it restarts that chat under a new session id,
+// so that id comes first; elsewhere the session id is used.
 let sid = ''
-const meta = { project: '', closed: false }
+const meta = { project: '', closed: false, spare: false } // spare: a chat the app prepared ahead that nobody has used yet
 let beat: { cancel: () => void } | undefined
 
 // The folder name of the chat's working directory; the app's own scratch folders have no sensible name.
 const projectOf = (cwd: string): string => {
   const parts = cwd.split(/[\\/]+/).filter(Boolean)
   const last = parts[parts.length - 1] ?? ''
-  if (!last || /scratch-workspaces/i.test(cwd) || /^[A-Za-z]:$/.test(last)) return 'Chat (no folder)'
+  if (!last || /scratch-workspaces/i.test(cwd) || /^spare-/.test(last) || /^[A-Za-z]:$/.test(last)) return 'Chat (no folder)'
   return last
 }
 
 const yard = atom({ plugin: 'crabby', key: 'yard' } as const, { busy: false, doneAt: 0, crabs: [] } as Yard)
 
 // What the desktop pet also wants to know: plan usage, the tool in use, errors, "needs you".
-const extra = { usage: -1, resetsAt: '', busySince: 0, tool: '', toolAt: 0, errorAt: 0, needs: false, needsAt: 0 }
+const extra = { usage: -1, resetsAt: '', busySince: 0, tool: '', lastTool: '', toolAt: 0, errorAt: 0, needs: false, needsAt: 0 }
 
 async function writePet($: EngineInterface): Promise<void> {
   try {
+    if (meta.spare) return
     const y = await read($, yard)
-    sid = sid || (await $.session.id())
+    sid = sid || (await $.env.get('CLAUDE_CODE_HOST_SESSION_ID')) || (await $.session.id())
     const body = {
       sid,
       project: meta.project,
@@ -48,6 +50,8 @@ async function writePet($: EngineInterface): Promise<void> {
       resetsAt: extra.resetsAt,
       busySince: extra.busySince,
       tool: extra.tool,
+      lastTool: extra.lastTool, // quick tools end before the pet looks: it keeps their item for a moment
+      toolAt: extra.toolAt,
       errorAt: extra.errorAt,
       needs: extra.needs,
       needsAt: extra.needsAt,
@@ -76,7 +80,7 @@ async function startPet($: EngineInterface): Promise<boolean> {
 }
 
 // ---- Helper crabs: a stable outfit per subagent ----
-const TIERS: readonly string[] = ['chef', 'pirate', 'dev', 'student', 'manager', 'teacher', 'wizard', 'scientist', 'ninja', 'musician', 'gardener', 'viking']
+const TIERS: readonly string[] = ['chef', 'pirate', 'dev', 'student', 'manager', 'wizard', 'ninja', 'viking']
 const hash = (s: string): number => {
   let h = 0
   for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0
@@ -92,6 +96,7 @@ export const register: Register = (on, options) => {
       description: 'Start or stop the crab desktop pet, a little crab that walks around your screen while Claude works',
     })
     meta.project = projectOf(e.cwd)
+    meta.spare = /[\\/]spare-[^\\/]*[\\/]?$/.test(e.cwd)
     meta.closed = false
     beat?.cancel()
     beat = $.clock.every(60000, () => {
@@ -100,8 +105,11 @@ export const register: Register = (on, options) => {
     await writePet($)
     if (options.autoStart === true) {
       try {
-        await startPet($)
-        await writePet($)
+        // The person turned the pet off (/pet, or Quit in its menu): leave it off until they run /pet again.
+        if (!(await $.fs.exists(`${await petDir($)}/off`))) {
+          await startPet($)
+          await writePet($)
+        }
       } catch {}
     }
     return next(e)
@@ -124,8 +132,9 @@ export const register: Register = (on, options) => {
       .then(st => (st.kind === 'file' ? (async () => (await $.clock.now()) - st.mtimeMs)() : Promise.resolve(1e9)))
       .catch(() => Promise.resolve(1e9))
     if (age < 6000) {
+      await $.fs.write(`${dir}/off`, '1') // remembered: no auto-start until the pet is started again
       await $.fs.write(`${dir}/quit`, '1')
-      return { text: 'Crab pet is going to sleep. It closes in a few seconds.' }
+      return { text: 'Crab pet is going to sleep. It closes in a few seconds and stays off until you run /pet again.' }
     }
     await setYard($, y => y)
     try {
@@ -138,6 +147,7 @@ export const register: Register = (on, options) => {
 
   // The main loop starts a turn: the main crab sets off.
   on('turn.start', async ($, e, next) => {
+    meta.spare = false // someone is using this chat: it gets its crab
     if (!e.agentId) {
       extra.needs = false
       extra.tool = ''
@@ -167,6 +177,7 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     if (e.agentId) return next(e)
     extra.tool = e.tool
+    extra.lastTool = e.tool
     extra.toolAt = await $.clock.now()
     if (e.tool === 'AskUserQuestion') {
       extra.needs = true

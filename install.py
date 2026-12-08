@@ -76,7 +76,7 @@ def install(args):
     mod_dir = os.path.join(base, 'mods', NAME)
     os.makedirs(pet_dir, exist_ok=True)
 
-    for f in ('crab_pet.py', 'sprites.json', 'start.vbs'):
+    for f in ('crab_pet.py', 'crab_art.py', 'sprites.json', 'start.vbs'):
         shutil.copy2(os.path.join(HERE, 'pet', f), os.path.join(pet_dir, f))
 
     pyw = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
